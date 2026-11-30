@@ -1,0 +1,58 @@
+name: Upload verified Windows test package
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_url:
+        description: Temporary HTTPS download URL for the verified CI artifact
+        required: true
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.actor == 'YF-lucky'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Verify and upload the test installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module <<'JS'
+          import {readFile,writeFile,stat} from 'node:fs/promises';
+          import {createReadStream,createWriteStream,openSync,closeSync} from 'node:fs';
+          import {createHash} from 'node:crypto';
+          import {Readable,Transform} from 'node:stream';
+          import {pipeline} from 'node:stream/promises';
+          import {execFileSync} from 'node:child_process';
+          const event=JSON.parse(await readFile(process.env.GITHUB_EVENT_PATH,'utf8'));
+          const url=event.inputs.artifact_url; console.log('::add-mask::'+url);
+          const parsed=new URL(url);
+          if(parsed.protocol!=='https:'||!parsed.hostname.endsWith('.oaiusercontent.com')||parsed.port)throw Error('Untrusted artifact host');
+          const response=await fetch(url,{signal:AbortSignal.timeout(600000)});
+          if(!response.ok)throw Error('Artifact download HTTP '+response.status);
+          const hash=createHash('sha256');let size=0;
+          await pipeline(Readable.fromWeb(response.body),new Transform({transform(chunk,encoding,done){size+=chunk.length;if(size>418421303)return done(Error('Artifact too large'));hash.update(chunk);done(null,chunk)}}),createWriteStream('artifact.zip'));
+          if(size!==418421303||hash.digest('hex')!=='230faa229a69da12529344bbaf3851bd183bc6f816c854a4d0cdb9f609f5c7be')throw Error('CI artifact digest mismatch');
+          const name='joyface-win-x64-0.2.0.zip',expected='b016d65464af0a6b1543fbb546877ea893b46ed187b54e2e1094d6253e236158';
+          const fd=openSync(name,'wx');try{execFileSync('unzip',['-p','artifact.zip',name],{stdio:['ignore',fd,'inherit']})}finally{closeSync(fd)}
+          const installerHash=createHash('sha256');for await(const chunk of createReadStream(name))installerHash.update(chunk);
+          if(installerHash.digest('hex')!==expected)throw Error('Installer digest mismatch');
+          const base='https://api.github.com/repos/YF-lucky/joyface-releases';
+          const headers={Authorization:'Bearer '+process.env.GH_TOKEN,Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'};
+          async function api(path,method='GET'){const r=await fetch(base+path,{method,headers});if(!r.ok)throw Error('GitHub API HTTP '+r.status);return r.status===204?null:r.json()}
+          const release=await api('/releases/tags/v0.2.0-test.1');
+          if(!release.prerelease||release.draft)throw Error('Only the published test release may be changed');
+          await writeFile('SHA256SUMS.txt',expected+'  '+name+'\n');
+          for(const file of [name,'SHA256SUMS.txt']){
+            const bytes=await readFile(file),digest='sha256:'+createHash('sha256').update(bytes).digest('hex');
+            const existing=release.assets.find(asset=>asset.name===file);
+            if(existing?.state==='uploaded'){if(existing.digest===digest&&existing.size===bytes.length){console.log('Already verified: '+file);continue}throw Error('Refuse replacing an existing uploaded asset')}
+            if(existing)await api('/releases/assets/'+existing.id,'DELETE');
+            const upload=await fetch('https://uploads.github.com/repos/YF-lucky/joyface-releases/releases/'+release.id+'/assets?name='+encodeURIComponent(file),{method:'POST',headers:{...headers,'Content-Type':'application/octet-stream','Content-Length':String(bytes.length)},body:bytes,signal:AbortSignal.timeout(600000)});
+            if(!upload.ok)throw Error('Asset upload HTTP '+upload.status);
+            const asset=await upload.json();
+            if(asset.state!=='uploaded'||asset.size!==bytes.length||(asset.digest&&asset.digest!==digest))throw Error('Uploaded asset verification failed');
+            console.log('Verified upload: '+asset.browser_download_url);
+          }
+          await writeFile(process.env.GITHUB_STEP_SUMMARY,'Verified Windows test installer uploaded to [the test release](https://github.com/YF-lucky/joyface-releases/releases/tag/v0.2.0-test.1).\n');
+          JS
