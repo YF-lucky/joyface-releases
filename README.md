@@ -1,7 +1,11 @@
-# JOYFACE Windows Releases
+# JOYFACE 下载
 
-Public distribution channel for JOYFACE Windows x64 packages and signed update manifests.
+**[下载 Windows 0.2.0 测试安装包](https://github.com/YF-lucky/joyface-releases/releases/download/v0.2.0-test.1/joyface-win-x64-0.2.0.zip)**
 
-No release is available yet. Only download packages from published Releases. Each stable release includes a versioned ZIP and `stable.json` verified by the updater's pinned Ed25519 public key.
+[查看发布说明与 SHA-256 校验值](https://github.com/YF-lucky/joyface-releases/releases/tag/v0.2.0-test.1)
 
-Company data, credentials and signing private keys are never distributed here.
+适用于 Windows x64。下载后完整解压，双击根目录 `安装.cmd`，按提示完成安装。
+
+当前为 **Pre-release 测试版**，供公司测试电脑试装验收。正式稳定版尚未发布，稳定版自动更新源将另行启用。
+
+此仓库用于分发安装包、校验文件和签名更新清单。公司数据、账号凭据及签名私钥不会上传到此仓库。
