@@ -1,0 +1,98 @@
+name: Prepare verified stable release draft
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  prepare:
+    if: github.actor == 'YF-lucky'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify installer and signed manifest, then prepare draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module <<'JS'
+          import {readFile,writeFile} from 'node:fs/promises';
+          import {createWriteStream} from 'node:fs';
+          import {createHash,verify} from 'node:crypto';
+          import {Readable,Transform} from 'node:stream';
+          import {pipeline} from 'node:stream/promises';
+          import {execFileSync} from 'node:child_process';
+          const REPOSITORY='YF-lucky/joyface-releases',VERSION='0.2.0',TAG='v'+VERSION;
+          const NAME='joyface-win-x64-'+VERSION+'.zip',EXPECTED_SIZE=420386562;
+          const EXPECTED_HASH='b016d65464af0a6b1543fbb546877ea893b46ed187b54e2e1094d6253e236158';
+          const API='https://api.github.com/repos/'+REPOSITORY;
+          const manifestBytes=await readFile('.release-candidates/'+VERSION+'/stable.json');
+          if(manifestBytes.length>65536)throw Error('Manifest too large');
+          const envelope=JSON.parse(manifestBytes),manifest=JSON.parse(envelope.manifest);
+          const expectedUrl='https://github.com/'+REPOSITORY+'/releases/download/'+TAG+'/'+NAME;
+          if(manifest.format!==1||manifest.version!==VERSION||manifest.platform!=='win32-x64'||manifest.size!==EXPECTED_SIZE||manifest.sha256!==EXPECTED_HASH||manifest.url!==expectedUrl)throw Error('Manifest contract mismatch');
+          const response=await fetch('https://github.com/'+REPOSITORY+'/releases/download/v0.2.0-test.1/'+NAME,{signal:AbortSignal.timeout(600000)});
+          if(!response.ok)throw Error('Test installer download HTTP '+response.status);
+          const hash=createHash('sha256');let size=0;
+          await pipeline(Readable.fromWeb(response.body),new Transform({transform(chunk,encoding,done){size+=chunk.length;if(size>EXPECTED_SIZE)return done(Error('Installer too large'));hash.update(chunk);done(null,chunk)}}),createWriteStream(NAME));
+          if(size!==EXPECTED_SIZE||hash.digest('hex')!==EXPECTED_HASH)throw Error('Installer digest mismatch');
+          const inspect=[
+            'import json,zipfile,sys',
+            'z=zipfile.ZipFile(sys.argv[1])',
+            "names={n.replace(chr(92),'/'):n for n in z.namelist()}",
+            "print(json.dumps({'identity':json.loads(z.read(names['release.json'])),'publicKey':z.read(names['deploy/windows/update-public.pub']).decode('utf-8')}))"
+          ].join('\n');
+          const information=JSON.parse(execFileSync('python3',['-c',inspect,NAME],{encoding:'utf8',maxBuffer:65536}));
+          if(information.identity.version!==VERSION||information.identity.platform!=='win32-x64'||information.identity.repository!==REPOSITORY)throw Error('Installer identity mismatch');
+          if(!verify(null,Buffer.from(envelope.manifest),information.publicKey,Buffer.from(envelope.signature,'base64')))throw Error('Manifest does not match the installed client trust key');
+          await writeFile('stable.json',manifestBytes);
+          await writeFile('SHA256SUMS.txt',EXPECTED_HASH+'  '+NAME+'\n'+createHash('sha256').update(manifestBytes).digest('hex')+'  stable.json\n');
+          const headers={Authorization:'Bearer '+process.env.GH_TOKEN,Accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'};
+          async function api(path,method='GET',body){
+            const result=await fetch(API+path,{method,headers:{...headers,...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})});
+            if(!result.ok)throw Error('GitHub API HTTP '+result.status);
+            return result.status===204?null:result.json();
+          }
+          const releases=await api('/releases?per_page=100');
+          let release=releases.find(item=>item.tag_name===TAG);
+          if(release&&!release.draft)throw Error('Stable release is already published; refuse modifying it');
+          if(!release)release=await api('/releases','POST',{
+            tag_name:TAG,target_commitish:process.env.GITHUB_SHA,name:'JOYFACE '+VERSION+' Windows 正式版',draft:true,prerelease:false,
+            body:[
+              'Windows x64 完整安装包。下载并完整解压后，双击根目录“安装.cmd”。',
+              '',
+              '默认每6小时检查发行版本，每日03:00–03:30（服务器当地时间）为自动更新维护窗口，可由管理员调整。',
+              '',
+              '附件包含 '+NAME+'、原有 Ed25519 更新密钥签名的 stable.json 和 SHA256SUMS.txt。更新器从 /releases/latest/download/stable.json 获取正式更新目录。',
+              '',
+              '程序构建提交：b9cc26f9b6d1a803b28c9a0b4e4376a19c5ab247。最新主分支与此包的程序内容一致，后续合入仅涉及发布密钥保护、测试和文档。',
+              '',
+              'Windows 161项测试以及原生安装、目录权限、后台任务、重启数据保留、签名更新、失败回滚和中断恢复均通过。',
+              '',
+              '迁移已有实例前，请备份完整 DATA_DIR，并由服务器本机管理员核对账号、授权、资料、附件与源文件夹访问权限。',
+              '',
+              '安装包 SHA-256：'+EXPECTED_HASH+'。'
+            ].join('\n')
+          });
+          const existingAssets=await api('/releases/'+release.id+'/assets?per_page=100');
+          for(const file of [NAME,'stable.json','SHA256SUMS.txt']){
+            const bytes=await readFile(file),digest='sha256:'+createHash('sha256').update(bytes).digest('hex');
+            const existing=existingAssets.find(asset=>asset.name===file);
+            if(existing?.state==='uploaded'){
+              if(existing.digest===digest&&existing.size===bytes.length){console.log('Already verified: '+file);continue}
+              throw Error('Refuse replacing a different uploaded draft asset');
+            }
+            if(existing)await api('/releases/assets/'+existing.id,'DELETE');
+            const result=await fetch('https://uploads.github.com/repos/'+REPOSITORY+'/releases/'+release.id+'/assets?name='+encodeURIComponent(file),{
+              method:'POST',headers:{...headers,'Content-Type':'application/octet-stream','Content-Length':String(bytes.length)},body:bytes,signal:AbortSignal.timeout(600000)
+            });
+            if(!result.ok)throw Error('Asset upload HTTP '+result.status);
+            const asset=await result.json();
+            if(asset.state!=='uploaded'||asset.size!==bytes.length||(asset.digest&&asset.digest!==digest))throw Error('Draft asset verification failed');
+            console.log('Verified draft asset: '+file);
+          }
+          const finalRelease=await api('/releases/'+release.id);
+          if(!finalRelease.draft||finalRelease.prerelease)throw Error('Unexpected release state');
+          console.log('Stable files prepared in draft: '+finalRelease.html_url);
+          await writeFile(process.env.GITHUB_STEP_SUMMARY,'### Stable files ready for review\n\n[Open the draft release]('+finalRelease.html_url+')\n\nZIP, signed stable.json and checksums verified. This workflow does not publish the draft or change a production server.\n');
+          
+          JS
